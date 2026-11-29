@@ -13,7 +13,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import random
+import signal
 import sys
 import time
 from datetime import datetime, timezone
@@ -21,7 +23,17 @@ from datetime import datetime, timezone
 import httpx
 
 
+def _test_ignore_sigterm() -> None:
+    """Test-only: act like a wedged worker that ignores a polite stop signal.
+
+    Exercises the partial-start cleanup's grace period and SIGKILL escalation.
+    """
+    if os.getenv("SAMPLE_WORKER_IGNORE_SIGTERM", "0").lower() in ("1", "true", "yes"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
 def main() -> int:
+    _test_ignore_sigterm()
     p = argparse.ArgumentParser(description="sample transcoding-shard logger")
     p.add_argument("--base-url", required=True)
     p.add_argument("--job-id", required=True)

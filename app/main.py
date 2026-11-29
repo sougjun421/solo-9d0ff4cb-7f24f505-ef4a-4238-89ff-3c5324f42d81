@@ -8,7 +8,8 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from . import services
@@ -24,8 +25,15 @@ from .schemas import (
     LogQueryResponse,
     SampleRunOut,
     SampleRunRequest,
+    SampleRunStartErrorEnvelope,
 )
-from .runner import list_runs, spawn_sample_run
+from .runner import (
+    SampleRunStartError,
+    list_runs,
+    reap_orphaned_runs,
+    spawn_sample_run,
+    stop_all_workers,
+)
 
 
 def get_db():
@@ -40,7 +48,16 @@ def get_db():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    yield
+    # A previous API instance may have died mid-run, leaving RUNNING rows with
+    # no live supervisor. This is a single-instance deployment, so reconcile
+    # them to FAILED before accepting traffic.
+    reap_orphaned_runs()
+    try:
+        yield
+    finally:
+        # Terminate workers we own so a clean restart does not leave orphans
+        # racing the next instance's reconciliation.
+        stop_all_workers()
 
 
 app = FastAPI(
@@ -214,17 +231,43 @@ def query_logs(
 # ---------------------------------------------------------------------------
 # Sample process orchestration
 # ---------------------------------------------------------------------------
+def _start_error_handler(request: Request, exc: SampleRunStartError):
+    # The run record is already FAILED with finished_at/detail persisted;
+    # return its id alongside the error so it can be queried directly.
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": {
+                "message": exc.detail,
+                "run_id": exc.run_id,
+                "status": "FAILED",
+            }
+        },
+    )
+
+
+app.add_exception_handler(SampleRunStartError, _start_error_handler)
+
+
 @app.post(
     "/api/v1/sample-runs",
     response_model=SampleRunOut,
     status_code=201,
     tags=["sample-runs"],
     summary="Spawn local sample shard processes writing one job's logs",
+    responses={
+        500: {
+            "model": SampleRunStartErrorEnvelope,
+            "description": (
+                "Partial launch: already-started workers were stopped and "
+                "awaited; the run is persisted FAILED and its id is returned"
+            ),
+        }
+    },
 )
-def start_sample_run(req: SampleRunRequest, db: Session = Depends(get_db)):
+def start_sample_run(req: SampleRunRequest):
     base_url = os.getenv("SAMPLE_BASE_URL", "http://127.0.0.1:8000")
     run = spawn_sample_run(
-        db,
         job_id=req.job_id.strip(),
         processes=req.processes,
         lines_per_process=req.lines_per_process,
@@ -233,6 +276,19 @@ def start_sample_run(req: SampleRunRequest, db: Session = Depends(get_db)):
         seed=req.seed,
         base_url=base_url,
     )
+    return SampleRunOut.model_validate(run)
+
+
+@app.get(
+    "/api/v1/sample-runs/{run_id}",
+    response_model=SampleRunOut,
+    tags=["sample-runs"],
+    summary="Get one sample run by id (status/detail/finished_at)",
+)
+def get_sample_run(run_id: int, db: Session = Depends(get_db)):
+    run = db.get(SampleRun, run_id)
+    if run is None:
+        raise HTTPException(404, f"sample run {run_id} not found")
     return SampleRunOut.model_validate(run)
 
 

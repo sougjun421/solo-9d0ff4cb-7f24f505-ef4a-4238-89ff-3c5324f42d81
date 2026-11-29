@@ -12,8 +12,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-    ports:
-      - "5432:5432"
+    # Not published to the host: the API reaches it over the compose network,
+    # and this avoids clashing with a local PostgreSQL on 5432.
+    expose:
+      - "5432"
 
   api:
     build: .
@@ -22,13 +24,15 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://debug:debugpass@db:5432/debuglogs
+      # Sample workers are spawned as subprocesses inside this container and
+      # call the API over its published loopback address.
       SAMPLE_BASE_URL: http://127.0.0.1:8000
+      # Before killing workers on API shutdown, wait this long for SIGTERM.
+      SAMPLE_STOP_GRACE_SECONDS: "5"
     ports:
       - "8000:8000"
-    # Sample workers are spawned as subprocesses inside this container and
-    # call the API over loopback, so one service is enough.
-    volumes:
-      - ./data:/srv/data
+    # Give in-flight sample runs time to be finalized on SIGTERM.
+    stop_grace_period: 20s
 
 volumes:
   pgdata:

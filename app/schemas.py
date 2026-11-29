@@ -115,3 +115,15 @@ class SampleRunOut(BaseModel):
     finished_at: datetime | None
 
     model_config = {"from_attributes": True}
+
+
+class SampleRunStartErrorOut(BaseModel):
+    """Error body for a failed/partial sample-run launch (HTTP 500)."""
+
+    message: str
+    run_id: int
+    status: str = "FAILED"
+
+
+class SampleRunStartErrorEnvelope(BaseModel):
+    detail: SampleRunStartErrorOut
